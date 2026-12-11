@@ -7,7 +7,7 @@ suite remains runnable on machines that only have Git installed.
 from __future__ import annotations
 
 import shutil
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import Path, PurePosixPath
 
 import pytest
@@ -321,3 +321,83 @@ def test_run_update_git_template_into_mercurial_project(
         git("tag", "2.0.0")
     run_update(proj, defaults=True, overwrite=True, quiet=True)
     assert (proj / "greeting.txt").read_text() == "Hello World\nline2 changed\n"
+
+
+def _template_with(
+    hg: BaseCommand, src: Path, files: Mapping[str | Path, str | bytes | Path]
+) -> None:
+    """Write an hg template from `files`, with the answers file, and tag v1."""
+    spec: dict[str | Path, str | bytes | Path] = {
+        src / "copier.yml": "name:\n  type: str\n",
+        src / ".copier-answers.yml.jinja": "{{ _copier_answers|tojson }}\n",
+        **files,
+    }
+    build_file_tree(spec)
+    _hg_init(hg, src)
+    _hg_commit(hg, src, "v1", tag="1.0.0")
+
+
+def _init_project(hg: BaseCommand, src: Path, proj: Path) -> None:
+    run_copy(f"hg+{src}", proj, data={"name": "World"}, defaults=True, quiet=True)
+    _hg_init(hg, proj)
+    _hg_commit(hg, proj, "initial")
+
+
+def test_run_update_hg_binary_template_change(tmp_path: Path, hg: BaseCommand) -> None:
+    src, proj = tmp_path / "template", tmp_path / "proj"
+    _template_with(hg, src, {src / "data.bin": b"\x00\x01v1\n"})
+    _init_project(hg, src, proj)
+    build_file_tree({src / "data.bin": b"\x00\x01v2\n"})
+    _hg_commit(hg, src, "v2", tag="2.0.0")
+    run_update(proj, defaults=True, overwrite=True, quiet=True)
+    assert (proj / "data.bin").read_bytes() == b"\x00\x01v2\n"
+
+
+def test_run_update_hg_binary_conflict_keeps_user_version(
+    tmp_path: Path, hg: BaseCommand
+) -> None:
+    src, proj = tmp_path / "template", tmp_path / "proj"
+    _template_with(hg, src, {src / "data.bin": b"\x00\x01v1\n"})
+    _init_project(hg, src, proj)
+    build_file_tree({proj / "data.bin": b"\x00\x01user\n"})
+    _hg_commit(hg, proj, "user edit")
+    build_file_tree({src / "data.bin": b"\x00\x01tpl\n"})
+    _hg_commit(hg, src, "v2", tag="2.0.0")
+    with pytest.raises(UserMessageError, match="conflict"):
+        run_update(proj, defaults=True, overwrite=True, quiet=True)
+    assert (proj / "data.bin").read_bytes() == b"\x00\x01user\n"
+
+
+def test_run_update_hg_retargets_symlink(tmp_path: Path, hg: BaseCommand) -> None:
+    src, proj = tmp_path / "template", tmp_path / "proj"
+    build_file_tree(
+        {
+            src / "copier.yml": "_preserve_symlinks: true\n",
+            src / "a.txt": "A\n",
+            src / "b.txt": "B\n",
+            src / "link.txt": Path("a.txt"),
+            src / ".copier-answers.yml.jinja": "{{ _copier_answers|tojson }}\n",
+        }
+    )
+    _hg_init(hg, src)
+    _hg_commit(hg, src, "v1", tag="1.0.0")
+    run_copy(f"hg+{src}", proj, defaults=True, quiet=True)
+    assert (proj / "link.txt").readlink() == Path("a.txt")
+    _hg_init(hg, proj)
+    _hg_commit(hg, proj, "initial")
+    (src / "link.txt").unlink()
+    (src / "link.txt").symlink_to("b.txt")
+    _hg_commit(hg, src, "v2", tag="2.0.0")
+    run_update(proj, defaults=True, overwrite=True, quiet=True)
+    assert (proj / "link.txt").is_symlink()
+    assert (proj / "link.txt").readlink() == Path("b.txt")
+
+
+def test_run_update_hg_pretend_touches_nothing(tmp_path: Path, hg: BaseCommand) -> None:
+    src, proj = tmp_path / "template", tmp_path / "proj"
+    _template_with(hg, src, {src / "g.txt.jinja": "Hello {{ name }}\nv1\n"})
+    _init_project(hg, src, proj)
+    build_file_tree({src / "g.txt.jinja": "Hello {{ name }}\nv2\n"})
+    _hg_commit(hg, src, "v2", tag="2.0.0")
+    run_update(proj, defaults=True, overwrite=True, quiet=True, pretend=True)
+    assert (proj / "g.txt").read_text() == "Hello World\nv1\n"

@@ -1777,10 +1777,12 @@ class Worker:
             with suppress(OSError):
                 directory.rmdir()
         if merged_paths:
+            names = ", ".join(sorted(str(p) for p in merged_paths))
             raise UserMessageError(
                 "Merge conflicts while updating: "
-                + ", ".join(sorted(str(p) for p in merged_paths))
-                + ". Resolve the conflict markers, then commit."
+                f"{names}. Text files were updated with conflict markers; "
+                "binary files and symlinks keep your version. "
+                "Resolve the conflicts, then commit."
             )
 
     def _reconcile_path(
@@ -1792,51 +1794,68 @@ class Worker:
         new_root: Path,
         merged_paths: set[Path],
     ) -> None:
-        """Reconcile a single relative path between old and new template."""
+        """Reconcile a single relative path between old and new template.
+
+        Files the user did not touch take the template version. Files changed on
+        both sides are three-way merged when they are text; binaries and
+        symlinks cannot be merged line-wise, so the user's version is kept and
+        the path is reported as a conflict.
+        """
         old_p = old_root / relpath
         new_p = new_root / relpath
         dst_p = project_root / relpath
         ours_p = snapshot_root / relpath
-        if self.match_skip(relpath) and dst_p.exists():
+        if self.match_skip(relpath) and _entry_exists(dst_p):
             return
-        if new_p.is_file():
-            if not old_p.is_file():
-                # Template added the file: create it, unless the user already
-                # has one, in which case merge (base = empty).
-                if ours_p.is_file():
-                    self._merge_file(
-                        dst_p, ours_p, _EMPTY, new_p, merged_paths, relpath
-                    )
-                else:
-                    dst_p.parent.mkdir(parents=True, exist_ok=True)
-                    copy2(new_p, dst_p)
-            elif old_p.read_bytes() != new_p.read_bytes():
-                # Template modified the file: 3-way merge the user's version
-                # (snapshot) with the old base and the new template.
-                self._merge_file(dst_p, ours_p, old_p, new_p, merged_paths, relpath)
-        elif old_p.is_file():
-            # Template removed the file: delete it if untouched by the user.
-            unchanged = (not ours_p.exists()) or (
-                ours_p.is_file() and ours_p.read_bytes() == old_p.read_bytes()
-            )
-            if unchanged:
-                dst_p.unlink(missing_ok=True)
+        if not _entry_exists(new_p):
+            # Template removed the entry: delete it if untouched by the user.
+            if _entry_exists(old_p) and _same_entry(ours_p, old_p):
+                _remove_entry(dst_p)
+            return
+        user_untouched = _same_entry(ours_p, old_p) if _entry_exists(old_p) else not (
+            _entry_exists(ours_p)
+        )
+        template_changed = (not _entry_exists(old_p)) or not _same_entry(old_p, new_p)
+        if not template_changed:
+            return
+        if user_untouched:
+            # Take the template version verbatim (file or symlink).
+            _replace_with(new_p, dst_p)
+            return
+        # The user changed the entry too. Symlinks and binaries have no
+        # line-based merge: keep the user's version and report a conflict.
+        if (
+            new_p.is_symlink()
+            or old_p.is_symlink()
+            or ours_p.is_symlink()
+            or _is_binary(new_p)
+            or _is_binary(old_p)
+            or _is_binary(ours_p)
+        ):
+            # `run_copy` overwrote the working copy with the new template, so
+            # restore the user's version from the snapshot before reporting.
+            if _entry_exists(ours_p):
+                _replace_with(ours_p, dst_p)
+            else:
+                _remove_entry(dst_p)
+            merged_paths.add(relpath)
+            return
+        # Text files: three-way merge the user's version with the old base and
+        # the new template.
+        self._merge_file(
+            dst_p, ours_p, old_p if _entry_exists(old_p) else _EMPTY, new_p
+        )
+        if _has_conflict_markers(dst_p):
+            merged_paths.add(relpath)
 
     def _merge_file(
-        self,
-        dst_p: Path,
-        ours_p: Path,
-        base_p: Path,
-        theirs_p: Path,
-        merged_paths: set[Path],
-        relpath: Path,
+        self, dst_p: Path, ours_p: Path, base_p: Path, theirs_p: Path
     ) -> None:
         """3-way merge the user version, base and new template into `dst_p`."""
         dst_p.parent.mkdir(parents=True, exist_ok=True)
-        if ours_p.is_file():
-            dst_p.write_bytes(ours_p.read_bytes())
-        else:
-            dst_p.write_bytes(b"")
+        if dst_p.is_symlink():
+            dst_p.unlink()
+        dst_p.write_bytes(ours_p.read_bytes() if ours_p.is_file() else b"")
         rc = get_git()[
             "merge-file",
             "-L",
@@ -1851,9 +1870,7 @@ class Worker:
             str(theirs_p),
         ].run(retcode=None)[0]
         if rc > 1:
-            raise UserMessageError(f"Merge failed for {relpath}.")
-        if rc == 1:
-            merged_paths.add(relpath)
+            raise UserMessageError(f"Merge failed for {dst_p.name}.")
 
     def _git_initialize_repo(self) -> None:
         """Initialize a git repository in the current directory."""
@@ -2096,22 +2113,78 @@ def get_update_data(
 
 
 def _iter_relative_files(*roots: Path) -> Iterator[Path]:
-    """Yield files present in any of `roots`, as paths relative to each root.
+    """Yield files and symlinks present in any of `roots`, as relative paths.
 
     Paths are deduplicated and sorted, so callers see each relative path once.
+    Symlinks are yielded as leaves; their targets are not followed.
     """
     seen: set[Path] = set()
     for root in roots:
         if not root.exists():
             continue
         for path in root.rglob("*"):
-            if path.is_file() and not path.is_symlink():
+            if path.is_symlink() or path.is_file():
                 seen.add(path.relative_to(root))
     yield from sorted(seen)
 
 
+def _is_binary(path: Path) -> bool:
+    """Tell whether `path` holds binary content (a NUL byte within a sample)."""
+    if not path.is_file() or path.is_symlink():
+        return False
+    with path.open("rb") as f:
+        return b"\0" in f.read(8000)
+
+
+def _same_entry(a: Path, b: Path) -> bool:
+    """Tell whether two working-tree entries are identical.
+
+    Compares symlink targets for symlinks, and exact bytes for regular files.
+    Missing entries never match an existing one.
+    """
+    if not a.exists() and not a.is_symlink():
+        return not b.exists() and not b.is_symlink()
+    if not b.exists() and not b.is_symlink():
+        return False
+    if a.is_symlink() or b.is_symlink():
+        return a.is_symlink() and b.is_symlink() and a.readlink() == b.readlink()
+    return a.read_bytes() == b.read_bytes()
+
+
 _EMPTY = Path(os.devnull)
 """A path that reads as empty, usable as a merge base for new files."""
+
+
+def _entry_exists(path: Path) -> bool:
+    """Tell whether `path` exists as a file, directory or symlink (even broken)."""
+    return path.is_symlink() or path.exists()
+
+
+def _remove_entry(path: Path) -> None:
+    """Remove a file or symlink, ignoring absence."""
+    if path.is_symlink() or path.exists():
+        path.unlink()
+
+
+def _replace_with(src: Path, dst: Path) -> None:
+    """Replace `dst` with a faithful copy of `src` (symlink or regular file)."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    _remove_entry(dst)
+    if src.is_symlink():
+        dst.symlink_to(src.readlink())
+    else:
+        copy2(src, dst)
+
+
+def _has_conflict_markers(path: Path) -> bool:
+    """Tell whether a merged file still contains conflict markers."""
+    if not path.is_file() or path.is_symlink():
+        return False
+    with path.open("rb") as f:
+        return any(
+            line.rstrip() in {b"<<<<<<< before updating", b">>>>>>> after updating"}
+            for line in f
+        )
 
 
 def _remove_old_files(prefix: Path, cmp: dircmp[str], rm_common: bool = False) -> None:
