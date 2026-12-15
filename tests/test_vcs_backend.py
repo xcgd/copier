@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from copier import run_copy
 from copier._subproject import Subproject
 from copier._template import Template
 from copier._vcs import BACKENDS, backend_for, detect_backend_for_path
@@ -67,3 +68,17 @@ def test_detect_backend_for_path_outside_any_repo(tmp_path: Path) -> None:
 
 def test_registry_names_lists_registered_backends() -> None:
     assert "git" in VCSBackend.registry_names()
+
+
+def test_render_context_exposes_template_vcs(tmp_path: Path) -> None:
+    src = tmp_path / "template"
+    build_file_tree(
+        {
+            src / "copier.yml": "",
+            src / "vcs.txt.jinja": "{{ _copier_conf.vcs }}",
+        }
+    )
+    git_save(src)
+    dst = tmp_path / "out"
+    run_copy(str(src), dst, defaults=True, quiet=True)
+    assert (dst / "vcs.txt").read_text() == "git"

@@ -457,6 +457,7 @@ class Worker:
                 "answers_file": lambda: PurePath(self.answers_relpath),
                 "vcs_ref": lambda: self.resolved_vcs_ref,
                 "vcs_ref_hash": lambda: self.template.commit_hash,
+                "vcs": lambda: self.template.vcs,
                 "data": lambda: self.data,
                 "settings": lambda: self.settings,
                 "exclude": lambda: self.exclude,

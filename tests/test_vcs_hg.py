@@ -609,3 +609,18 @@ def test_run_update_hg_project_in_repo_subdirectory(
     run_update(proj, defaults=True, overwrite=True, quiet=True)
     assert (proj / "g.txt").read_text() == "v2\n"
     assert not (proj / "other.txt").exists()
+
+
+def test_render_context_exposes_hg_vcs(tmp_path: Path, hg: BaseCommand) -> None:
+    src = tmp_path / "template"
+    build_file_tree(
+        {
+            src / "copier.yml": "",
+            src / "vcs.txt.jinja": "{{ _copier_conf.vcs }}",
+        }
+    )
+    _hg_init(hg, src)
+    _hg_commit(hg, src, "init")
+    dst = tmp_path / "out"
+    run_copy(f"hg+{src}", dst, defaults=True, quiet=True)
+    assert (dst / "vcs.txt").read_text() == "hg"
