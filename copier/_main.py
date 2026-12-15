@@ -458,6 +458,7 @@ class Worker:
                 "vcs_ref": lambda: self.resolved_vcs_ref,
                 "vcs_ref_hash": lambda: self.template.commit_hash,
                 "vcs": lambda: self.template.vcs,
+                "dst_vcs": lambda: self.subproject.vcs,
                 "data": lambda: self.data,
                 "settings": lambda: self.settings,
                 "exclude": lambda: self.exclude,

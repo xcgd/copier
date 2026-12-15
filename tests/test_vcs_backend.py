@@ -82,3 +82,34 @@ def test_render_context_exposes_template_vcs(tmp_path: Path) -> None:
     dst = tmp_path / "out"
     run_copy(str(src), dst, defaults=True, quiet=True)
     assert (dst / "vcs.txt").read_text() == "git"
+
+
+def test_render_context_dst_vcs_none_for_new_directory(tmp_path: Path) -> None:
+    src = tmp_path / "template"
+    build_file_tree(
+        {
+            src / "copier.yml": "",
+            src / "dst_vcs.txt.jinja": "{{ _copier_conf.dst_vcs }}",
+        }
+    )
+    git_save(src)
+    dst = tmp_path / "out"
+    run_copy(str(src), dst, defaults=True, quiet=True)
+    assert (dst / "dst_vcs.txt").read_text() == "None"
+
+
+def test_render_context_dst_vcs_detects_git_repo(tmp_path: Path) -> None:
+    src = tmp_path / "template"
+    build_file_tree(
+        {
+            src / "copier.yml": "",
+            src / "dst_vcs.txt.jinja": "{{ _copier_conf.dst_vcs }}",
+        }
+    )
+    git_save(src)
+    dst = tmp_path / "out"
+    dst.mkdir()
+    build_file_tree({dst / "existing.txt": "existing\n"})
+    git_save(dst)
+    run_copy(str(src), dst, defaults=True, overwrite=True, quiet=True)
+    assert (dst / "dst_vcs.txt").read_text() == "git"

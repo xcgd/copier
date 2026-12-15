@@ -624,3 +624,41 @@ def test_render_context_exposes_hg_vcs(tmp_path: Path, hg: BaseCommand) -> None:
     dst = tmp_path / "out"
     run_copy(f"hg+{src}", dst, defaults=True, quiet=True)
     assert (dst / "vcs.txt").read_text() == "hg"
+
+
+def test_render_context_dst_vcs_none_for_new_directory(
+    tmp_path: Path, hg: BaseCommand
+) -> None:
+    src = tmp_path / "template"
+    build_file_tree(
+        {
+            src / "copier.yml": "",
+            src / "dst_vcs.txt.jinja": "{{ _copier_conf.dst_vcs }}",
+        }
+    )
+    _hg_init(hg, src)
+    _hg_commit(hg, src, "init")
+    dst = tmp_path / "out"
+    run_copy(f"hg+{src}", dst, defaults=True, quiet=True)
+    assert (dst / "dst_vcs.txt").read_text() == "None"
+
+
+def test_render_context_dst_vcs_detects_hg_repo(
+    tmp_path: Path, hg: BaseCommand
+) -> None:
+    src = tmp_path / "template"
+    build_file_tree(
+        {
+            src / "copier.yml": "",
+            src / "dst_vcs.txt.jinja": "{{ _copier_conf.dst_vcs }}",
+        }
+    )
+    _hg_init(hg, src)
+    _hg_commit(hg, src, "init")
+    dst = tmp_path / "out"
+    dst.mkdir()
+    build_file_tree({dst / "existing.txt": "existing\n"})
+    _hg_init(hg, dst)
+    _hg_commit(hg, dst, "dst init")
+    run_copy(f"hg+{src}", dst, defaults=True, overwrite=True, quiet=True)
+    assert (dst / "dst_vcs.txt").read_text() == "hg"
